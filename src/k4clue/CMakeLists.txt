@@ -17,8 +17,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ]]
 
-set(SOURCES_COMMON
-  ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithmWrapper.cpp
+set(SOURCES
+  ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithm.cpp
+  ${PROJECT_SOURCE_DIR}/src/ClueBackend.cpp
   ${PROJECT_SOURCE_DIR}/src/CLUECalorimeterHit.cpp
   ${PROJECT_SOURCE_DIR}/src/CLUENtuplizer.cpp
 )

@@ -24,11 +24,12 @@ set(ExternalData_URL_TEMPLATES
 )
 
 set(SOURCES_GPU
-  ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithmWrapper.cpp
+  ${PROJECT_SOURCE_DIR}/src/ClueBackend.cpp
 )
 
 set(SOURCES_CPU
   ${PROJECT_SOURCE_DIR}/src/CLUECalorimeterHit.cpp
+  ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithm.cpp
 )
 
 set(SOURCES ${SOURCES_CPU} ${SOURCES_GPU})
@@ -62,5 +63,11 @@ if(CMAKE_CUDA_COMPILER)
 
   target_link_libraries(ClueGaudiAlgorithmWrapperCUDA PUBLIC
     -L${CMAKE_CUDA_COMPILER}/../../lib64
+  )
+
+  set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithm.cpp
+    PROPERTIES
+    COMPILE_DEFINITIONS "K4CLUE_MODULE_CUDA"
   )
 endif()

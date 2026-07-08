@@ -16,7 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "ClueGaudiAlgorithmWrapper.h"
+#include "ClueGaudiAlgorithm.h"
 
 #include "IO_helper.h"
 
@@ -28,13 +28,11 @@
 using namespace dd4hep;
 using namespace DDSegmentation;
 
-constexpr float C_MM_NS_SQUARED = 299.792458f * 299.792458f;
-
-#if defined(ALPAKA_ACC_GPU_CUDA_ENABLED)
+#if defined(K4CLUE_MODULE_CUDA)
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<4>, "ClueGaudiAlgorithmWrapperCUDA4D")
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<3>, "ClueGaudiAlgorithmWrapperCUDA3D")
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<2>, "ClueGaudiAlgorithmWrapperCUDA2D")
-#elif defined(ALPAKA_ACC_GPU_HIP_ENABLED)
+#elif defined(K4CLUE_MODULE_HIP)
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<4>, "ClueGaudiAlgorithmWrapperHIP4D")
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<3>, "ClueGaudiAlgorithmWrapperHIP3D")
 DECLARE_COMPONENT_WITH_ID(ClueGaudiAlgorithmWrapper<2>, "ClueGaudiAlgorithmWrapperHIP2D")
@@ -67,20 +65,15 @@ std::pair<size_t, size_t> resolveIndex(const std::vector<size_t>& offsets, size_
 } // anonymous namespace
 
 template <uint8_t nDim>
+ClueGaudiAlgorithmWrapper<nDim>::~ClueGaudiAlgorithmWrapper() {
+  if (m_backend != nullptr) {
+    destroyBackend<nDim>(m_backend);
+    m_backend = nullptr;
+  }
+}
+
+template <uint8_t nDim>
 StatusCode ClueGaudiAlgorithmWrapper<nDim>::initialize() {
-  m_queue = clue::get_queue(0u);
-
-  const auto seeding_distance = (m_seed_dc < 0.f) ? m_dc : m_seed_dc;
-  const auto outlier_distance = (m_dm < 0.f) ? m_dc : m_dm;
-  auto start = std::chrono::high_resolution_clock::now();
-  m_clueAlgo = std::make_optional<clue::Clusterer<nDim>>(*m_queue, m_dc, m_rhoc, outlier_distance, seeding_distance,
-                                                         m_pointsPerBin);
-  auto finish = std::chrono::high_resolution_clock::now();
-  std::chrono::duration<double> elapsed = finish - start;
-  debug() << "ClueGaudiAlgorithmWrapper: Set up time: " << elapsed.count() * 1000 << " ms" << endmsg;
-  info() << "CLUEAlgo will run on device " << alpaka::getName(alpaka::getDev(*m_queue)) << " and params " << m_dc
-         << ", " << m_rhoc << ", " << outlier_distance << ", " << seeding_distance << endmsg;
-
   if (m_strategyName == "PerDetectorRegion") {
     m_strategy = Strategy::PerDetectorRegion;
   } else if (m_strategyName == "MergeCollections") {
@@ -92,26 +85,33 @@ StatusCode ClueGaudiAlgorithmWrapper<nDim>::initialize() {
     return StatusCode::FAILURE;
   }
 
+  ClueCoordinate clueCoord;
   if (m_coordinateName == "Cartesian") {
     m_coordinate = Coordinate::Cartesian;
+    clueCoord = ClueCoordinate::Cartesian;
   } else if (m_coordinateName == "Polar") {
     m_coordinate = Coordinate::Polar;
-    // set periodic coordinates for CLUE algo
-    if (nDim == 4) {
-      // TODO: Implement custom metric weighted and periodic at the same time
+    clueCoord = ClueCoordinate::Polar;
+    if constexpr (nDim == 4) {
       error() << "Polar coordinates not yet supported for 4D clustering" << endmsg;
       return StatusCode::FAILURE;
     }
-    std::vector<uint8_t> coord(nDim, 0);
-    coord[1] = 1; // set phi coordinate as periodic
-    m_clueAlgo->setWrappedCoordinates(coord);
   } else {
     error() << "Unknown coordinate: " << m_coordinateName << endmsg;
     return StatusCode::FAILURE;
   }
 
-  // Add CellIDEncodingString to CLUE clusters and CLUE calo hits
-  // Get collection metadata cellID which is valid for both EB and EE
+  m_backend = createBackend<nDim>();
+  bool isOk = setupBackend<nDim>(m_backend, m_dc, m_rhoc, m_dm, m_seed_dc, m_pointsPerBin, clueCoord);
+  if (not isOk) {
+    error() << "No available device";
+    return StatusCode::FAILURE;
+  }
+
+  info() << "CLUEAlgo will run with params " << m_dc << ", " << m_rhoc << ", "
+         << ((m_dm < 0.f) ? m_dc.value() : m_dm.value()) << ", "
+         << ((m_seed_dc < 0.f) ? m_dc.value() : m_seed_dc.value()) << endmsg;
+
   const std::string cellIDstr =
       k4FWCore::getCellIDEncoding(inputLocations("CaloHitsCollections")[0], this).value_or("");
   for (auto i = 0u; i < outputLocationsSize(); ++i)
@@ -167,109 +167,51 @@ void ClueGaudiAlgorithmWrapper<nDim>::printTimingReport(std::vector<float>& vals
 }
 
 template <uint8_t nDim>
-clue::PointsHost<nDim>
-ClueGaudiAlgorithmWrapper<nDim>::fillCLUEPoints(const std::vector<clue::CLUECalorimeterHit>& clue_hits,
-                                                float* floatBuffer, int* intBuffer) const {
-  size_t nPoints = clue_hits.size();
+ResultMap ClueGaudiAlgorithmWrapper<nDim>::runAlgo(std::vector<clue::CLUECalorimeterHit>& clue_hits,
+                                                   const uint32_t offset) const {
+  ClueCoordinate clueCoord =
+      (m_coordinate == Coordinate::Cartesian) ? ClueCoordinate::Cartesian : ClueCoordinate::Polar;
 
-  if (m_coordinate == Coordinate::Cartesian) {
-    for (size_t i = 0; i < nPoints; ++i) {
-      const auto& position = clue_hits[i].getPosition();
-      floatBuffer[i] = position.x;           // Fill x coordinates
-      floatBuffer[nPoints + i] = position.y; // Fill y coordinates
-      if constexpr (nDim >= 3)
-        floatBuffer[nPoints * 2 + i] = position.z; // Fill z coordinates
-      if constexpr (nDim >= 4)
-        floatBuffer[nPoints * 3 + i] = clue_hits[i].getTime();    // Fill time coordinates
-      floatBuffer[nPoints * nDim + i] = clue_hits[i].getEnergy(); // Fill weights
-    }
-  } else if (m_coordinate == Coordinate::Polar) {
-    for (size_t i = 0; i < nPoints; ++i) {
-      float phi = clue_hits[i].getPhi();
-      // Normalize phi to [0, 2*pi] for periodic distance calculation
-      // (clue::PeriodicEuclideanMetric only works with positive periods)
-      if (phi < 0) {
-        phi += 2.0f * M_PI;
-      }
-
-      floatBuffer[i] = clue_hits[i].getTheta(); // Fill theta coordinates
-      floatBuffer[nPoints + i] = phi;           // Fill phi coordinates
-      if constexpr (nDim >= 3)
-        floatBuffer[nPoints * 2 + i] = clue_hits[i].getPosition().z; // Fill z coordinates
-      floatBuffer[nPoints * nDim + i] = clue_hits[i].getEnergy();    // Fill weights
-    }
-  } // if Cartesian or Polar (else should not happen due to checks in initialize())
-
-  // Construct and return the PointsSoA object
-  return clue::PointsHost<nDim>(*m_queue, nPoints, floatBuffer, intBuffer);
-}
-
-template <uint8_t nDim>
-clue::AssociationMapHost ClueGaudiAlgorithmWrapper<nDim>::runAlgo(std::vector<clue::CLUECalorimeterHit>& clue_hits,
-                                                                  const uint32_t offset) const {
-  // Fill CLUE inputs
-  size_t nPoints = clue_hits.size();
-  std::vector<float> floatBuffer(nPoints * (nDim + 1));
-  std::vector<int> intBuffer(nPoints * 2);
-  auto cluePoints = fillCLUEPoints(clue_hits, floatBuffer.data(), intBuffer.data());
-
-  // Run CLUE
-  debug() << "Running CLUEAlgo on device " << alpaka::getName(alpaka::getDev(*m_queue)) << " in " << (uint16_t)nDim
-          << "D" << endmsg;
-
-  // measure excution time of make_clusters
   auto start = std::chrono::high_resolution_clock::now();
-  if (m_coordinate == Coordinate::Cartesian) {
-    if constexpr (nDim == 4) {
-      auto metric = clue::metrics::WeightedEuclidean<nDim>(1.f, 1.f, 1.f, C_MM_NS_SQUARED);
-      m_clueAlgo->make_clusters(*m_queue, cluePoints, metric);
-    } else {
-      m_clueAlgo->make_clusters(*m_queue, cluePoints);
-    }
-  } else if (m_coordinate == Coordinate::Polar) {
-    std::array<float, nDim> periods{}; // zero-initialize all to non-periodic
-    periods[1] = 2.0f * M_PI;          // set phi coordinate as periodic
-    clue::PeriodicEuclideanMetric<nDim> metric(periods);
-    m_clueAlgo->make_clusters(*m_queue, cluePoints, metric);
-  } // if Cartesian or Polar (else should not happen due to checks in initialize())
-
+  auto clueClusters = launchClustering<nDim>(m_backend, clue_hits, clueCoord);
   auto finish = std::chrono::high_resolution_clock::now();
+
   std::chrono::duration<double> elapsed = finish - start;
   info() << "ClueGaudiAlgorithmWrapper: Elapsed time: " << elapsed.count() * 1000 << " ms" << endmsg;
 
-  auto clueClusters = m_clueAlgo->getClusters(cluePoints);
-
   debug() << "Finished running CLUE algorithm" << endmsg;
 
-  // Including CLUE info in cluePoints
-  const auto clusterIndexes = cluePoints.clusterIndexes();
-  for (int32_t i = 0; i < cluePoints.size(); i++) {
-    // offset is 0 for the barrel and is the number of clusters in the barrel for the endcap
-    clue_hits[i].setClusterIndex(clusterIndexes[i] + offset);
-    verbose() << "CLUE Point #" << i << " : (x,y,z) = (" << clue_hits[i].getPosition().x << ","
-              << clue_hits[i].getPosition().y << "," << clue_hits[i].getPosition().z << ")";
-    if (clusterIndexes[i] == -1) {
-      verbose() << " is outlier" << endmsg;
-      clue_hits[i].setStatus(clue::CLUECalorimeterHit::Status::outlier);
-    } else {
-      verbose() << " is follower of cluster #" << clusterIndexes[i] << endmsg;
-      clue_hits[i].setStatus(clue::CLUECalorimeterHit::Status::follower);
+  // Initialise all hits as outliers and then fill followers
+  for (auto& clueHit : clue_hits) {
+    clueHit.setClusterIndex(-1);
+    clueHit.setStatus(clue::CLUECalorimeterHit::Status::outlier);
+  }
+  for (uint32_t clusterIndex = 0; clusterIndex < clueClusters.size(); ++clusterIndex) {
+    for (const uint32_t pointIndex : clueClusters[clusterIndex]) {
+      if (pointIndex >= clue_hits.size()) {
+        error() << "Invalid point index " << pointIndex << " in cluster " << clusterIndex << endmsg;
+        continue;
+      }
+      clue_hits[pointIndex].setClusterIndex(clusterIndex + offset);
+      clue_hits[pointIndex].setStatus(clue::CLUECalorimeterHit::Status::follower);
+      verbose() << "CLUE Point #" << pointIndex << " : (x,y,z) = (" << clue_hits[pointIndex].getPosition().x << ","
+                << clue_hits[pointIndex].getPosition().y << "," << clue_hits[pointIndex].getPosition().z << ")"
+                << " is follower of cluster #" << clusterIndex << endmsg;
     }
-  } // for cluePoints
+  }
 
   return clueClusters;
 }
 
 template <uint8_t nDim>
 void ClueGaudiAlgorithmWrapper<nDim>::fillFinalClusters(std::vector<clue::CLUECalorimeterHit> const& clue_hits,
-                                                        clue::AssociationMapHost const& clusterMap,
-                                                        ClusterColl& clusters,
+                                                        ResultMap const& clusterMap, ClusterColl& clusters,
                                                         const std::vector<const CaloHitColl*>& calo_coll) const {
   // Precompute cumulative offsets once
   const auto collOffsets = makeOffsets(calo_coll);
 
   for (auto cl = 0u; cl < clusterMap.size(); ++cl) {
-    if (clusterMap.empty(cl)) // check if there are elements associated with index cl
+    if (clusterMap[cl].empty()) // check if there are elements associated with index cl
       continue;
 
     auto cluster = clusters.create();
@@ -305,8 +247,8 @@ void ClueGaudiAlgorithmWrapper<nDim>::fillFinalClusters(std::vector<clue::CLUECa
 
 template <uint8_t nDim>
 void ClueGaudiAlgorithmWrapper<nDim>::fillFinalClustersPerLayer(
-    std::vector<clue::CLUECalorimeterHit> const& clue_hits, clue::AssociationMapHost const& clusterMap,
-    ClusterColl& clusters, const std::vector<const CaloHitColl*>& calo_coll) const {
+    std::vector<clue::CLUECalorimeterHit> const& clue_hits, ResultMap const& clusterMap, ClusterColl& clusters,
+    const std::vector<const CaloHitColl*>& calo_coll) const {
   if constexpr (nDim == 2) {
     // Precompute cumulative offsets once
     const auto collOffsets = makeOffsets(calo_coll);
