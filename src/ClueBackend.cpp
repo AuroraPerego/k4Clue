@@ -1,6 +1,20 @@
 /*
  * Copyright (c) 2020-2024 Key4hep-Project.
- * Licensed under the Apache License, Version 2.0.
+ *
+ * This file is part of Key4hep.
+ * See https://key4hep.github.io/key4hep-doc/ for further info.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 #include "ClueBackend.h"
 
@@ -32,33 +46,33 @@ void destroyBackend(ClueBackend<nDim>* backend) {
 }
 
 template <uint8_t nDim>
-bool setupBackend(ClueBackend<nDim>* backend, float dc, float rhoc, float dm, float seedDc, int pointsPerBin,
+std::string setupBackend(ClueBackend<nDim>* backend, float dc, float rhoc, float dm, float seedDc, int pointsPerBin,
                   ClueCoordinate coordinate) {
   const std::vector<ALPAKA_BACKEND::Device> devices = alpaka::getDevs(clue::Platform{});
 
-  for (const auto& device : devices) {
-    std::cout << " - " << alpaka::getName(device) << "\n";
-  }
+  //for (const auto& device : devices) {
+  //  std::cout << " - " << alpaka::getName(device) << "\n";
+  //}
 
   if (devices.empty()) {
-    return false;
+    return "";
   }
 
   backend->queue = clue::get_queue(devices.front());
-  std::cout << "CLUEAlgo will run on device " << alpaka::getName(alpaka::getDev(*backend->queue)) << "\n";
+  //info() << "CLUEAlgo will run on device " << alpaka::getName(alpaka::getDev(*backend->queue)) << endmsg;
 
   const float seedingDistance = (seedDc < 0.f) ? dc : seedDc;
   const float outlierDistance = (dm < 0.f) ? dc : dm;
 
   backend->clueAlgo.emplace(*backend->queue, dc, rhoc, outlierDistance, seedingDistance, pointsPerBin);
 
-  if (coordinate == ClueCoordinate::Polar) {
+  if (nDim > 1 and coordinate == ClueCoordinate::Polar) {
     std::vector<int> wrappedCoordinates(nDim, 0);
     wrappedCoordinates[1] = 1;
     backend->clueAlgo->setWrappedCoordinates(wrappedCoordinates);
   }
 
-  return true;
+  return alpaka::getName(alpaka::getDev(*backend->queue));
 }
 
 template <uint8_t nDim>
@@ -92,7 +106,7 @@ void fillCluePoints(const std::vector<clue::CLUECalorimeterHit>& clue_hits, Clue
         floatBuffer[nPoints * 2 + i] = clue_hits[i].getPosition().z; // Fill z coordinates
       floatBuffer[nPoints * nDim + i] = clue_hits[i].getEnergy();    // Fill weights
     }
-  } // if Cartesian or Polar (else should not happen due to checks in initialize())
+  }
 }
 
 template <uint8_t nDim>
@@ -155,7 +169,7 @@ ResultMap launchVertexing(ClueBackend<1>* backend, const std::vector<float>& zip
   return makeAssociationMap<1>(cluePoints);
 }
 
-// Explicit instantiations: keep them because definitions are in this .cpp.
+// Explicit instantiations
 template struct ClueBackend<1>;
 template struct ClueBackend<2>;
 template struct ClueBackend<3>;
@@ -171,77 +185,11 @@ template void destroyBackend<2>(ClueBackend<2>*);
 template void destroyBackend<3>(ClueBackend<3>*);
 template void destroyBackend<4>(ClueBackend<4>*);
 
-template bool setupBackend<1>(ClueBackend<1>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<2>(ClueBackend<2>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<3>(ClueBackend<3>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<4>(ClueBackend<4>*, float, float, float, float, int, ClueCoordinate);
+template std::string setupBackend<1>(ClueBackend<1>*, float, float, float, float, int, ClueCoordinate);
+template std::string setupBackend<2>(ClueBackend<2>*, float, float, float, float, int, ClueCoordinate);
+template std::string setupBackend<3>(ClueBackend<3>*, float, float, float, float, int, ClueCoordinate);
+template std::string setupBackend<4>(ClueBackend<4>*, float, float, float, float, int, ClueCoordinate);
 
 template ResultMap launchClustering<2>(ClueBackend<2>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
 template ResultMap launchClustering<3>(ClueBackend<3>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
 template ResultMap launchClustering<4>(ClueBackend<4>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
-
-/*
-
-
-
-template <uint8_t nDim>
-clue::AssociationMapHost launchClustering(ClueBackend<nDim>* backend,
-                                          clue::PointsHost<nDim>& cluePoints,
-                                          ClueCoordinate coordinate) {
-  if (coordinate == ClueCoordinate::Cartesian) {
-    if constexpr (nDim == 4) {
-      auto metric = clue::metrics::WeightedEuclidean<nDim>(1.f, 1.f, 1.f, C_MM_NS_SQUARED);
-      backend->clueAlgo->make_clusters(*backend->queue, cluePoints, metric);
-    } else {
-      backend->clueAlgo->make_clusters(*backend->queue, cluePoints);
-    }
-  } else if (coordinate == ClueCoordinate::Polar) {
-    std::array<float, nDim> periods{};
-    periods[1] = 2.0f * M_PI;
-    clue::PeriodicEuclideanMetric<nDim> metric(periods);
-    backend->clueAlgo->make_clusters(*backend->queue, cluePoints, metric);
-  }
-
-  return backend->clueAlgo->getClusters(cluePoints);
-}
-
-clue::AssociationMapHost launchVertexing(ClueBackend<1>* backend,
-                                          clue::PointsHost<1>& cluePoints) {
-  backend->clueAlgo->make_clusters(*backend->queue, cluePoints);
-  return backend->clueAlgo->getClusters(cluePoints);
-}
-
-// explicit instantiations
-template struct ClueBackend<1>;
-template struct ClueBackend<2>;
-template struct ClueBackend<3>;
-template struct ClueBackend<4>;
-
-template ClueBackend<1>* createBackend<1>();
-template ClueBackend<2>* createBackend<2>();
-template ClueBackend<3>* createBackend<3>();
-template ClueBackend<4>* createBackend<4>();
-
-template void destroyBackend<1>(ClueBackend<1>*);
-template void destroyBackend<2>(ClueBackend<2>*);
-template void destroyBackend<3>(ClueBackend<3>*);
-template void destroyBackend<4>(ClueBackend<4>*);
-
-template bool setupBackend<1>(ClueBackend<1>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<2>(ClueBackend<2>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<3>(ClueBackend<3>*, float, float, float, float, int, ClueCoordinate);
-template bool setupBackend<4>(ClueBackend<4>*, float, float, float, float, int, ClueCoordinate);
-
-template clue::Queue& backendQueue<1>(ClueBackend<1>*);
-template clue::Queue& backendQueue<2>(ClueBackend<2>*);
-template clue::Queue& backendQueue<3>(ClueBackend<3>*);
-template clue::Queue& backendQueue<4>(ClueBackend<4>*);
-
-template const clue::Queue& backendQueue<1>(const ClueBackend<1>*);
-template const clue::Queue& backendQueue<2>(const ClueBackend<2>*);
-template const clue::Queue& backendQueue<3>(const ClueBackend<3>*);
-template const clue::Queue& backendQueue<4>(const ClueBackend<4>*);
-
-template clue::AssociationMapHost launchClustering<2>(ClueBackend<2>*, clue::PointsHost<2>&, ClueCoordinate);
-template clue::AssociationMapHost launchClustering<3>(ClueBackend<3>*, clue::PointsHost<3>&, ClueCoordinate);
-template clue::AssociationMapHost launchClustering<4>(ClueBackend<4>*, clue::PointsHost<4>&, ClueCoordinate);*/

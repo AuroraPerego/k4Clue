@@ -63,8 +63,6 @@ struct ClueGaudiAlgorithmWrapper final
   std::pair<float, float> stats(const std::vector<float>& v);
   void printTimingReport(std::vector<float>& vals, int repeats, const std::string label);
 
-  // clue::PointsHost<nDim> fillCLUEPoints(const std::vector<clue::CLUECalorimeterHit>& clue_hits, float* floatBuffer,
-  //                                       int* intBuffer) const;
   ResultMap runAlgo(std::vector<clue::CLUECalorimeterHit>& clue_hits, const uint32_t offset = 0) const;
 
   void fillFinalClusters(std::vector<clue::CLUECalorimeterHit> const& clue_hits, ResultMap const& clusterMap,

@@ -102,14 +102,14 @@ StatusCode ClueGaudiAlgorithmWrapper<nDim>::initialize() {
   }
 
   m_backend = createBackend<nDim>();
-  bool isOk = setupBackend<nDim>(m_backend, m_dc, m_rhoc, m_dm, m_seed_dc, m_pointsPerBin, clueCoord);
-  if (not isOk) {
+  std::string device = setupBackend<nDim>(m_backend, m_dc, m_rhoc, m_dm, m_seed_dc, m_pointsPerBin, clueCoord);
+  if (device.empty()) {
     error() << "No available device";
     return StatusCode::FAILURE;
   }
-
-  info() << "CLUEAlgo will run with params " << m_dc << ", " << m_rhoc << ", "
-         << ((m_dm < 0.f) ? m_dc.value() : m_dm.value()) << ", "
+  info() << "CLUEAlgo will run on device " << device
+         << " with params " << m_dc << ", " << m_rhoc << ", 'FollowerDistance':"
+         << ((m_dm < 0.f) ? m_dc.value() : m_dm.value()) << ", 'SeedCriticalDistance':"
          << ((m_seed_dc < 0.f) ? m_dc.value() : m_seed_dc.value()) << endmsg;
 
   const std::string cellIDstr =
