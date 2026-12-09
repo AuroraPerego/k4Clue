@@ -168,7 +168,7 @@ ResultMap ClueGaudiAlgorithmWrapper<nDim>::runAlgo(std::vector<clue::CLUECalorim
       (m_coordinate == Coordinate::Cartesian) ? ClueCoordinate::Cartesian : ClueCoordinate::Polar;
 
   auto start = std::chrono::high_resolution_clock::now();
-  auto clueClusters = launchClustering<nDim>(m_backend, clue_hits, clueCoord);
+  auto clueClusters = launchClustering<nDim>(m_backend, clue_hits, clueCoord, m_param);
   auto finish = std::chrono::high_resolution_clock::now();
 
   std::chrono::duration<double> elapsed = finish - start;

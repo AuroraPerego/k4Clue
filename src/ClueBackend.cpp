@@ -13,8 +13,6 @@
 #include <optional>
 #include <vector>
 
-constexpr float C_MM_NS_SQUARED = 299.792458f * 299.792458f;
-
 template <uint8_t nDim>
 struct ClueBackend {
   std::optional<clue::Clusterer<nDim>> clueAlgo;
@@ -115,7 +113,7 @@ ResultMap makeAssociationMap(const clue::PointsHost<nDim>& cluePoints) {
 
 template <uint8_t nDim>
 ResultMap launchClustering(ClueBackend<nDim>* backend, const std::vector<clue::CLUECalorimeterHit>& hits,
-                           ClueCoordinate coordinate) {
+                           ClueCoordinate coordinate, float param) {
   std::vector<float> floatBuffer;
   std::vector<int> intBuffer;
   size_t nPoints = hits.size();
@@ -127,7 +125,7 @@ ResultMap launchClustering(ClueBackend<nDim>* backend, const std::vector<clue::C
 
   if (coordinate == ClueCoordinate::Cartesian) {
     if constexpr (nDim == 4) {
-      auto metric = clue::metrics::WeightedEuclidean<nDim>(1.f, 1.f, 1.f, C_MM_NS_SQUARED);
+      auto metric = clue::metrics::WeightedEuclidean<nDim>(1.f, 1.f, 1.f, param);
       backend->clueAlgo->make_clusters(*backend->queue, cluePoints, metric);
     } else {
       backend->clueAlgo->make_clusters(*backend->queue, cluePoints);
@@ -176,9 +174,9 @@ template bool setupBackend<2>(ClueBackend<2>*, float, float, float, float, int, 
 template bool setupBackend<3>(ClueBackend<3>*, float, float, float, float, int, ClueCoordinate);
 template bool setupBackend<4>(ClueBackend<4>*, float, float, float, float, int, ClueCoordinate);
 
-template ResultMap launchClustering<2>(ClueBackend<2>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
-template ResultMap launchClustering<3>(ClueBackend<3>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
-template ResultMap launchClustering<4>(ClueBackend<4>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate);
+template ResultMap launchClustering<2>(ClueBackend<2>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate, float);
+template ResultMap launchClustering<3>(ClueBackend<3>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate, float);
+template ResultMap launchClustering<4>(ClueBackend<4>*, const std::vector<clue::CLUECalorimeterHit>&, ClueCoordinate, float);
 
 /*
 
@@ -242,6 +240,6 @@ template const clue::Queue& backendQueue<2>(const ClueBackend<2>*);
 template const clue::Queue& backendQueue<3>(const ClueBackend<3>*);
 template const clue::Queue& backendQueue<4>(const ClueBackend<4>*);
 
-template clue::AssociationMapHost launchClustering<2>(ClueBackend<2>*, clue::PointsHost<2>&, ClueCoordinate);
-template clue::AssociationMapHost launchClustering<3>(ClueBackend<3>*, clue::PointsHost<3>&, ClueCoordinate);
-template clue::AssociationMapHost launchClustering<4>(ClueBackend<4>*, clue::PointsHost<4>&, ClueCoordinate);*/
+template clue::AssociationMapHost launchClustering<2>(ClueBackend<2>*, clue::PointsHost<2>&, ClueCoordinate, float);
+template clue::AssociationMapHost launchClustering<3>(ClueBackend<3>*, clue::PointsHost<3>&, ClueCoordinate, float);
+template clue::AssociationMapHost launchClustering<4>(ClueBackend<4>*, clue::PointsHost<4>&, ClueCoordinate, float);*/

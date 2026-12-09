@@ -34,7 +34,7 @@ class CLUECalorimeterHit;
 
 template <uint8_t nDim>
 ResultMap launchClustering(ClueBackend<nDim>* backend, const std::vector<clue::CLUECalorimeterHit>& hits,
-                           ClueCoordinate coordinate);
+                           ClueCoordinate coordinate, float param);
 
 ResultMap launchVertexing(ClueBackend<1>* backend, const std::vector<float>& zip, const std::vector<float>& pt);
 

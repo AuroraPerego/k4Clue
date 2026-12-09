@@ -37,6 +37,8 @@ using CaloHitColl = edm4hep::CalorimeterHitCollection;
 using ClusterColl = edm4hep::ClusterCollection;
 using retType = std::tuple<ClusterColl, CaloHitColl>;
 
+constexpr float C_MM_NS_SQUARED = 299.792458f * 299.792458f;
+
 template <uint8_t nDim>
 struct ClueGaudiAlgorithmWrapper final
     : k4FWCore::MultiTransformer<retType(const std::vector<const CaloHitColl*>& calo_coll)> {
@@ -94,6 +96,8 @@ private:
 
   Gaudi::Property<float> m_seed_dc{this, "SeedCriticalDistance", -1.0f,
                                    "Distance used to compute the local density of a point"};
+
+  Gaudi::Property<float> m_param{this, "weight", C_MM_NS_SQUARED, "metric weight"};
 
   Gaudi::Property<int> m_pointsPerBin{this, "PointsPerBin", 10,
                                       "Average number of points that are to be found inside a bin"};
