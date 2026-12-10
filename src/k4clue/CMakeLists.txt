@@ -20,23 +20,11 @@ limitations under the License.
 set(SOURCES_COMMON
   ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithmWrapper.cpp
   ${PROJECT_SOURCE_DIR}/src/CLUECalorimeterHit.cpp
-)
-
-set(SOURCES_CPU
-  ${SOURCES_COMMON}
   ${PROJECT_SOURCE_DIR}/src/CLUENtuplizer.cpp
 )
 
-set(SOURCES_GPU_TARGET
-  ${SOURCES_COMMON}
-)
-
-set(GPU_LANGUAGE_SOURCES
-  ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithmWrapper.cpp
-)
-
 gaudi_add_module(ClueGaudiAlgorithmWrapper
-  SOURCES ${SOURCES_CPU}
+  SOURCES ${SOURCES}
   LINK Gaudi::GaudiKernel
   k4FWCore::k4FWCore
   DD4hep::DDCore
@@ -77,55 +65,4 @@ if(BUILD_TESTING)
     "PYTHONPATH=${PROJECT_BINARY_DIR}/${CMAKE_PROJECT_NAME}/genConfDir:${PROJECT_BINARY_DIR}/src/genConfDir:$ENV{PYTHONPATH}")
 
   ExternalData_Add_Target(k4clue_tests)
-endif()
-
-if(CMAKE_CUDA_COMPILER)
-  gaudi_add_module(ClueGaudiAlgorithmWrapperCUDA
-    SOURCES ${SOURCES_GPU_TARGET}
-    LINK Gaudi::GaudiKernel k4FWCore::k4FWCore DD4hep::DDCore EDM4HEP::edm4hep alpaka
-  )
-
-  target_include_directories(ClueGaudiAlgorithmWrapperCUDA PUBLIC
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-  )
-
-  target_link_libraries(ClueGaudiAlgorithmWrapperCUDA PUBLIC clue::CLUEstering)
-
-  set_target_properties(ClueGaudiAlgorithmWrapperCUDA PROPERTIES
-    CUDA_STANDARD 20
-    CXX_STANDARD 20
-    CUDA_ARCHITECTURES 75
-  )
-
-  set_source_files_properties(${GPU_LANGUAGE_SOURCES} PROPERTIES LANGUAGE CUDA)
-
-  target_compile_options(ClueGaudiAlgorithmWrapperCUDA PUBLIC
-    $<$<COMPILE_LANGUAGE:CUDA>:-DALPAKA_ACC_GPU_CUDA_ENABLED --expt-relaxed-constexpr -gencode
-    arch=compute_75,code=[sm_75,compute_75]>
-  )
-
-  target_link_libraries(ClueGaudiAlgorithmWrapperCUDA PUBLIC
-    -L${CMAKE_CUDA_COMPILER}/../../lib64
-  )
-endif()
-
-if(CMAKE_HIP_COMPILER)
-  gaudi_add_module(ClueGaudiAlgorithmWrapperHIP
-    SOURCES ${SOURCES_GPU_TARGET}
-    LINK Gaudi::GaudiKernel k4FWCore::k4FWCore DD4hep::DDCore EDM4HEP::edm4hep alpaka
-  )
-
-  target_include_directories(ClueGaudiAlgorithmWrapperHIP PUBLIC
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-    $<$<COMPILE_LANGUAGE:HIP>:${hip_INCLUDE_DIRS}>
-  )
-
-  target_link_libraries(ClueGaudiAlgorithmWrapperHIP PUBLIC clue::CLUEstering)
-
-  set_source_files_properties(${GPU_LANGUAGE_SOURCES} PROPERTIES LANGUAGE HIP)
-
-  target_compile_options(ClueGaudiAlgorithmWrapperHIP PUBLIC
-    $<$<COMPILE_LANGUAGE:HIP>:-DALPAKA_ACC_GPU_HIP_ENABLED>
-    $<$<COMPILE_LANGUAGE:CXX>:-DALPAKA_ACC_CPU_B_SEQ_T_SEQ_ENABLED -DALPAKA_ACC_CPU_B_SEQ_T_SEQ_SYNC_BACKEND>
-  )
 endif()
