@@ -196,7 +196,7 @@ ResultMap ClueGaudiAlgorithmWrapper<nDim>::runAlgo(std::vector<clue::CLUECalorim
       clue_hits[pointIndex].setStatus(clue::CLUECalorimeterHit::Status::follower);
       verbose() << "CLUE Point #" << pointIndex << " : (x,y,z) = (" << clue_hits[pointIndex].getPosition().x << ","
                 << clue_hits[pointIndex].getPosition().y << "," << clue_hits[pointIndex].getPosition().z << ")"
-                << " is follower of cluster #" << clusterIndex << endmsg;
+                << " is in cluster #" << clusterIndex << endmsg;
     }
   }
 
