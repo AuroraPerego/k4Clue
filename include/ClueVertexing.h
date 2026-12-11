@@ -26,7 +26,7 @@
 #include <edm4hep/ReconstructedParticleCollection.h>
 #include <edm4hep/VertexCollection.h>
 
-#include "ClueBackend.h"
+//#include "ClueBackend.h"
 
 #include <string>
 #include <unordered_set>
@@ -82,13 +82,11 @@ struct CLUEVertexing final : k4FWCore::Consumer<void(const VertexColl&, const Pa
   // ---- setup helpers ----
   void initializeTrees();
   void cleanTrees() const;
-
-  // ---- CLUE vertexing ----
+/*
   /// Runs CLUE on (zip, pt) pairs to find candidate vertex clusters.
   std::vector<int> runClueVertexing(const std::vector<float>& zip,
                                      const std::vector<float>& pt) const;
 
-  // ---- per-particle extraction ----
   /// Fills TrackInfo from the first available track, propagated to `target`.
   /// Returns false if the particle has no tracks (target propagation skipped).
   bool fillTrackInfo(const edm4hep::ReconstructedParticle& part,
@@ -113,27 +111,30 @@ struct CLUEVertexing final : k4FWCore::Consumer<void(const VertexColl&, const Pa
                                                 float beta = 1.0f) const;
 
   /// Combines all timing info for a particle into a single propagated time.
-  float computeParticleTime(const ParticleInfo& p) const;
 
+  float computeParticleTime(const ParticleInfo& p) const;
+  */
 private:
   SmartIF<ITHistSvc> m_ths;
 
   // CLUE algo
-  mutable ClueBackend<1>* m_backend = nullptr;
+  //mutable ClueBackend<1>* m_backend = nullptr;
 
   // Vertex-level
   mutable std::vector<float> v_x, v_y, v_z, v_time, v_timeErr;
   mutable std::vector<std::vector<int>> v_particles;
+  mutable std::vector<bool> v_isNeutralFit;
 
   // Particle-level
   mutable std::vector<std::vector<int>> part_tracks, part_clusters;
   mutable std::vector<bool> p_isVertexAssociated;
   mutable std::vector<float> p_time;
+  mutable std::vector<int> p_vertexIndex;
 
   // Track-level
   mutable std::vector<float> track_time, track_t0, track_path, track_beta;
   mutable std::vector<float> trk_D0, trk_phi, trk_omega, trk_Z0, trk_tanLambda;
-  mutable std::vector<float> trk_refPointX, trk_refPointY, trk_refPointZ;
+  mutable std::vector<float> trk_refX, trk_refY, trk_refZ;
   mutable std::vector<float> trk_zip, trk_pt;
 
   // Cluster-level

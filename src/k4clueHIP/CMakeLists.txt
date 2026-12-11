@@ -30,7 +30,6 @@ set(SOURCES_GPU
 set(SOURCES_CPU
   ${PROJECT_SOURCE_DIR}/src/CLUECalorimeterHit.cpp
   ${PROJECT_SOURCE_DIR}/src/ClueGaudiAlgorithm.cpp
-  ${PROJECT_SOURCE_DIR}/src/ClueVertexing.cpp
 )
 
 set(SOURCES ${SOURCES_CPU} ${SOURCES_GPU})

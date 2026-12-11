@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from Gaudi.Configuration import WARNING, INFO
+from Gaudi.Configuration import WARNING, INFO, VERBOSE
 from Configurables import ClueGaudiAlgorithmWrapper3D, CLUENtuplizer, THistSvc, EventDataSvc, MetadataSvc, CLUEVertexing
 from k4FWCore import ApplicationMgr, IOSvc
 
@@ -44,7 +44,7 @@ MyCLUENtuplizer = CLUENtuplizer("CLUEAnalysis",
 )
 
 MyCLUEVertexing = CLUEVertexing("CLUEVertexing",
-    OutputLevel = WARNING
+    OutputLevel = VERBOSE
 )
 
 str_params = str(rho).replace(".","p") + "_" + str(dc).replace(".","p") + "_" + str(dm).replace(".","p")

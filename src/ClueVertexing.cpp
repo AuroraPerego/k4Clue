@@ -1,428 +1,343 @@
-/*
- * Copyright (c) 2020-2024 Key4hep-Project.
- * Licensed under the Apache License, Version 2.0.
- */
+// SPDX-License-Identifier: Apache-2.0
 #include "ClueVertexing.h"
-
+#include "GaudiKernel/MsgStream.h"
+#include "edm4hep/CalorimeterHit.h"
+#include "edm4hep/Cluster.h"
+#include <TMatrixDSym.h>
+#include <TMatrixDSymEigen.h>
+#include <TVector3.h>
 #include <algorithm>
 #include <cmath>
-#include <numeric>
-#include <iostream>
-
-#include "CLUEstering/CLUEstering.hpp"
+#include <cstdint>
+#include <limits>
+#include <numbers>
+#include <optional>
+#include <set>
+#include <utility>
+#include <vector>
 
 DECLARE_COMPONENT(CLUEVertexing)
 
 namespace {
+using PFO = edm4hep::ReconstructedParticle;
+constexpr double c = 299.792458;
+constexpr double pion = 0.13957;
+constexpr float missing = -99.f;
+using Key = std::pair<std::uint64_t, int>;
+template<class T> Key key(const T& obj) {
+  const auto id = obj.getObjectID();
+  return {id.collectionID, id.index};
+}
+template<class T> TVector3 xyz(const T& p) { return {p.x, p.y, p.z}; }
+bool finite(const TVector3& p) {
+  return std::isfinite(p.X()) && std::isfinite(p.Y()) && std::isfinite(p.Z());
+}
+bool validTime(double t) { return std::isfinite(t) && t > -90.; }
+bool neutral(const PFO& p) { return std::abs(p.getCharge()) < 1e-6f; }
 
-constexpr float C_MM_PER_NS = 299.792458f;
-constexpr float M_PION = 0.13957f; // GeV/c^2
-
-enum class TrackStateLocation : int {
-  AtOther = 0,
-  AtIP = 1,
-  AtFirstHit = 2,
-  AtLastHit = 3,
-  AtCalorimeter = 4,
-  AtVertex = 5,
-};
-
-std::pair<float, float> computeHelixPathAndTimeToPoint(const edm4hep::TrackState& ts,
-                                                         const edm4hep::Vector3f& target,
-                                                         float beta = 1.0f) {
-  if (beta <= 0) return {0.f, -99.f};
-
-  const float D0 = ts.D0, phi0 = ts.phi, omega = ts.omega, tanL = ts.tanLambda;
-  const float x1 = ts.referencePoint.x, y1 = ts.referencePoint.y, z1 = ts.referencePoint.z;
-  const float x2 = target.x, y2 = target.y, z2 = target.z;
-
-  if (std::fabs(omega) < 1e-9f) {
-    const float dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
-    const float pathLength = std::sqrt(dx * dx + dy * dy + dz * dz);
-    return {pathLength, pathLength / (beta * C_MM_PER_NS)};
+struct Hit { TVector3 position; double time; };
+std::vector<Hit> pooledHits(const PFO& p) {
+  std::set<Key> seen;
+  std::vector<Hit> hits;
+  for (const auto& cl : p.getClusters()) {
+    if (!cl.isAvailable()) continue;
+    for (const auto& h : cl.getHits()) {
+      if (!h.isAvailable()) continue;
+      const auto pos = xyz(h.getPosition());
+      if (finite(pos) && seen.insert(key(h)).second)
+        hits.push_back({pos, h.getTime()});
+    }
   }
-
-  const float R = 1.0f / std::fabs(omega);
-  const float xc = x1 + (D0 + R) * std::sin(phi0);
-  const float yc = y1 - (D0 + R) * std::cos(phi0);
-
-  const float phi1 = std::atan2(y1 - yc, x1 - xc);
-  const float phi2 = std::atan2(y2 - yc, x2 - xc);
-
-  float dphi = phi2 - phi1;
-  if (dphi > M_PI) dphi -= 2.0f * M_PI;
-  if (dphi < -M_PI) dphi += 2.0f * M_PI;
-
-  const float pathLength = std::fabs(dphi / omega) * std::sqrt(1.f + tanL * tanL);
-  return {pathLength, pathLength / (beta * C_MM_PER_NS)};
+  return hits;
+}
+struct Axis { TVector3 p, u; };
+std::optional<Axis> makeAxis(const PFO& p) {
+  const auto hits = pooledHits(p);
+  if (hits.size() < 3) return {};
+  TVector3 mean;
+  for (const auto& h : hits) mean += h.position;
+  mean *= 1. / hits.size();
+  TMatrixDSym cov(3);
+  cov.Zero();
+  for (const auto& h : hits) {
+    const auto d = h.position - mean;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) cov(i,j) += d[i]*d[j];
+  }
+  const TMatrixDSymEigen eig(cov);
+  const auto e = eig.GetEigenValues();
+  const auto q = eig.GetEigenVectors();
+  int k = 0;
+  for (int i = 1; i < 3; ++i) if (e[i] > e[k]) k = i;
+  if (!(e[k] > 0) || e[k] - std::max(e[(k+1)%3], e[(k+2)%3]) < 1e-6*e[k])
+    return {};
+  return Axis{mean, TVector3(q(0,k), q(1,k), q(2,k)).Unit()};
+}
+struct Fit { TVector3 pos; std::vector<PFO> used; double rms = 0.; };
+std::optional<Fit> fitNeutralVertex(const std::vector<PFO>& candidates) {
+  Fit fit;
+  std::vector<Axis> axes;
+  std::set<Key> seen;
+  TMatrixDSym A(3);
+  A.Zero();
+  TVector3 b;
+  for (const auto& p : candidates) {
+    if (!seen.insert(key(p)).second) continue;
+    const auto axis = makeAxis(p);
+    if (!axis) continue;
+    const auto& [x,u] = *axis;
+    axes.push_back(*axis);
+    fit.used.push_back(p);
+    b += x - u*u.Dot(x);
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) A(i,j) += (i == j ? 1. : 0.) - u[i]*u[j];
+  }
+  if (axes.size() < 2) return {};
+  const TMatrixDSymEigen eig(A);
+  const auto l = eig.GetEigenValues();
+  const auto q = eig.GetEigenVectors();
+  if (!(std::min({l[0],l[1],l[2]}) > 1e-4*std::max({l[0],l[1],l[2]}))) return {};
+  for (int i = 0; i < 3; ++i) {
+    const TVector3 u(q(0,i), q(1,i), q(2,i));
+    fit.pos += u*(u.Dot(b)/l[i]);
+  }
+  if (!finite(fit.pos)) return {};
+  for (const auto& a : axes) fit.rms += (fit.pos-a.p).Cross(a.u).Mag2();
+  fit.rms = std::sqrt(fit.rms/axes.size());
+  return fit;
 }
 
-std::pair<float, float> computeMomentum(const edm4hep::TrackState& ts, float Bz = 2.0f) {
-  constexpr float a = 3e-4f;
-  if (std::fabs(ts.omega) < 1e-9f) return {0.f, 0.f};
-  const float pT = a * std::fabs(Bz / ts.omega);
-  const float p = pT * std::sqrt(1.0f + ts.tanLambda * ts.tanLambda);
-  return {pT, p};
+// Keep the existing approximate shortest-arc charged-track model.
+std::optional<double> helixLength(const edm4hep::TrackState& ts, const TVector3& target) {
+  const auto ref = xyz(ts.referencePoint);
+  if (std::abs(ts.omega) < 1e-9) {
+    const auto d = (target - ref).Mag();
+    if (std::isfinite(d)) return d;
+    return {};
+  }
+  const double r = 1./std::abs(ts.omega);
+  const double x = ref.X() + (ts.D0+r)*std::sin(ts.phi);
+  const double y = ref.Y() - (ts.D0+r)*std::cos(ts.phi);
+  const double phi = std::remainder(std::atan2(target.Y()-y, target.X()-x) -
+      std::atan2(ref.Y()-y, ref.X()-x), 2.*std::numbers::pi);
+  const double d = std::abs(phi/ts.omega)*std::hypot(1., static_cast<double>(ts.tanLambda));
+  if (std::isfinite(d)) return d;
+  return {};
 }
-
-std::pair<float, float> computeWeightedMeanAndStd(const std::vector<float>& v,
-                                                    const std::vector<float>& sigma) {
-  std::vector<float> w(v.size());
-  std::transform(sigma.begin(), sigma.end(), w.begin(), [](float s) { return 1.f / (s * s); });
-  const float wsum = std::accumulate(w.begin(), w.end(), 0.f);
-  const float wmean = std::inner_product(v.begin(), v.end(), w.begin(), 0.f) / wsum;
-  return {wmean, std::sqrt(1.f / wsum)};
+float transverseMomentum(const edm4hep::TrackState& ts) {
+  if (!std::isfinite(ts.omega) || std::abs(ts.omega) < 1e-9) return missing;
+  return std::abs(3e-4 * 2.0 / ts.omega);
 }
-
 } // namespace
 
-
-CLUEVertexing::~CLUEVertexing() {
-  if (m_backend != nullptr) {
-    destroyBackend<1>(m_backend);
-    m_backend = nullptr;
-  }
-}
+CLUEVertexing::~CLUEVertexing() = default;
 
 StatusCode CLUEVertexing::initialize() {
   if (Gaudi::Algorithm::initialize().isFailure()) return StatusCode::FAILURE;
-
   m_ths = service("THistSvc", true);
-
+  if (!m_ths) return StatusCode::FAILURE;
   t_vertices = new TTree("vertices", "vertices ntuple");
   if (m_ths->regTree("/rec/vertices", t_vertices).isFailure()) {
-    error() << "Couldn't register vertices tree" << endmsg;
+    error() << "Could not register vertices tree" << endmsg;
     return StatusCode::FAILURE;
   }
   t_particles = new TTree("particles", "particles ntuple");
   if (m_ths->regTree("/rec/particles", t_particles).isFailure()) {
-    error() << "Couldn't register particles tree" << endmsg;
+    error() << "Could not register particles tree" << endmsg;
     return StatusCode::FAILURE;
   }
   t_clusters = new TTree("clusters", "clusters ntuple");
   if (m_ths->regTree("/rec/clusters", t_clusters).isFailure()) {
-    error() << "Couldn't register clusters tree" << endmsg;
+    error() << "Could not register clusters tree" << endmsg;
     return StatusCode::FAILURE;
   }
   t_tracks = new TTree("tracks", "tracks ntuple");
   if (m_ths->regTree("/rec/tracks", t_tracks).isFailure()) {
-    error() << "Couldn't register tracks tree" << endmsg;
+    error() << "Could not register tracks tree" << endmsg;
     return StatusCode::FAILURE;
   }
-
   initializeTrees();
-  m_backend = createBackend<1>();
-  bool isOk = setupBackend<1>(m_backend, m_dc, m_rhoc, m_dm, m_seed_dc, m_pointsPerBin);
-  if (not isOk)
-    error() << "No available device";
-  auto deviceName = alpaka::getName(alpaka::getDev(backendQueue<1>(m_backend)));
-  info() << "CLUEAlgo will run on device " << deviceName << endmsg;
-
   return StatusCode::SUCCESS;
 }
 
-// =====================================================================
-// 1) CLUE-based vertexing on (zip, pt)
-// =====================================================================
-std::vector<int> CLUEVertexing::runClueVertexing(const std::vector<float>& zip,
-                                                   const std::vector<float>& pt) const {
-  const int n = static_cast<int>(zip.size());
-  std::vector<int> clusterIDs(n, -1);
-  if (n == 0) return clusterIDs;
-
-  std::vector<float> floatBuffer(n * 2);
-  std::vector<int> intBuffer(n * 2);
-  std::copy(zip.begin(), zip.end(), floatBuffer.begin());
-  std::copy(pt.begin(), pt.end(), floatBuffer.begin() + n);
-  clue::PointsHost<1> points(backendQueue<1>(m_backend), n, floatBuffer.data(), intBuffer.data());
-
-  auto clusters = launchVertexing(m_backend, points);
-
-  for (int i = 0; i < n; ++i) {
-    clusterIDs[i] = points.clusterIndexes()[i];
-    verbose() << "Point #" << i << " : (zip, pt) = (" <<  zip[i] << ","<< pt[i] << ")"
-              << " is in cluster " << clusterIDs[i] << endmsg;
-  }
-  return clusterIDs;
-}
-
-// =====================================================================
-// PCA direction estimate from cluster hit positions
-// =====================================================================
-edm4hep::Vector3f CLUEVertexing::estimateDirectionPCA(const std::vector<float>& x,
-                                                        const std::vector<float>& y,
-                                                        const std::vector<float>& z) const {
-  const int n = static_cast<int>(x.size());
-  if (n < 2) {
-    // Not enough points for PCA — fall back to straight-to-origin direction
-    if (n == 1) {
-      const float norm = std::sqrt(x[0] * x[0] + y[0] * y[0] + z[0] * z[0]);
-      if (norm > 1e-6f) return {x[0] / norm, y[0] / norm, z[0] / norm};
-    }
-    return {0.f, 0.f, 1.f};
-  }
-
-  const float mx = std::accumulate(x.begin(), x.end(), 0.f) / n;
-  const float my = std::accumulate(y.begin(), y.end(), 0.f) / n;
-  const float mz = std::accumulate(z.begin(), z.end(), 0.f) / n;
-
-  // 3x3 covariance matrix
-  float cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
-  for (int i = 0; i < n; ++i) {
-    const float dx = x[i] - mx, dy = y[i] - my, dz = z[i] - mz;
-    cxx += dx * dx; cxy += dx * dy; cxz += dx * dz;
-    cyy += dy * dy; cyz += dy * dz; czz += dz * dz;
-  }
-
-  // Power iteration for dominant eigenvector (avoids external linalg dependency)
-  float vx = 1.f, vy = 1.f, vz = 1.f;
-  for (int iter = 0; iter < 50; ++iter) {
-    const float nx = cxx * vx + cxy * vy + cxz * vz;
-    const float ny = cxy * vx + cyy * vy + cyz * vz;
-    const float nz = cxz * vx + cyz * vy + czz * vz;
-    const float norm = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (norm < 1e-9f) break;
-    vx = nx / norm; vy = ny / norm; vz = nz / norm;
-  }
-
-  // Orient outward from the origin, consistent with "away from IP" hypothesis
-  const float dot = vx * mx + vy * my + vz * mz;
-  if (dot < 0) { vx = -vx; vy = -vy; vz = -vz; }
-
-  return {vx, vy, vz};
-}
-
-std::pair<float, float> CLUEVertexing::propagateClusterTime(const edm4hep::Vector3f& clusterPos,
-                                                               const edm4hep::Vector3f& direction,
-                                                               float beta) const {
-  // Straight-line path length from origin along `direction` to the cluster,
-  // projected onto that direction (used when no track is available).
-  const float pathLength = std::sqrt(clusterPos.x * clusterPos.x +
-                                      clusterPos.y * clusterPos.y +
-                                      clusterPos.z * clusterPos.z);
-  const float dt = pathLength / (beta * C_MM_PER_NS);
-  return {pathLength, dt};
-}
-
-// =====================================================================
-// 2) Fill track / cluster info per particle
-// =====================================================================
-bool CLUEVertexing::fillTrackInfo(const edm4hep::ReconstructedParticle& part,
-                                   const edm4hep::Vector3f& target, TrackInfo& out) const {
-  if (part.getTracks().empty()) return false;
-
-  const auto& track = part.getTracks()[0]; // use the first track
-
-  auto ts1 = *std::find_if(track.getTrackStates().begin(), track.getTrackStates().end(),
-                            [](auto ts) { return static_cast<int>(ts.location) ==
-                                                 static_cast<int>(TrackStateLocation::AtIP); });
-  auto ts2 = *std::find_if(track.getTrackStates().begin(), track.getTrackStates().end(),
-                            [](auto ts) { return static_cast<int>(ts.location) ==
-                                                 static_cast<int>(TrackStateLocation::AtLastHit); });
-
-  out.D0 = ts2.D0; out.phi = ts2.phi; out.omega = ts2.omega;
-  out.Z0 = ts2.Z0; out.tanLambda = ts2.tanLambda;
-  out.refX = ts2.referencePoint.x; out.refY = ts2.referencePoint.y; out.refZ = ts2.referencePoint.z;
-  out.zip = ts1.Z0;
-
-  const auto [pT1, p1] = computeMomentum(ts1);
-  const auto [pT, p] = computeMomentum(ts2);
-  out.pt = pT1;
-  out.beta = p / std::sqrt(p * p + M_PION * M_PION);
-
-  const auto hits = track.getTrackerHits();
-  out.time = hits.empty() ? -99.f : hits.back().getTime();
-
-  const auto [path, deltaT] = computeHelixPathAndTimeToPoint(ts2, target, out.beta);
-  out.path = path;
-  out.t0 = out.time - deltaT;
-
-  return true;
-}
-
-std::vector<ClusterInfo> CLUEVertexing::fillClusterInfo(const edm4hep::ReconstructedParticle& part,
-                                                          bool hasTrack,
-                                                          const TrackInfo& trackAtLastHit) const {
-  std::vector<ClusterInfo> result;
-  result.reserve(part.getClusters().size());
-
-  for (const auto& cl : part.getClusters()) {
-    ClusterInfo ci;
-    ci.energy = cl.getEnergy();
-    ci.x = cl.getPosition().x; ci.y = cl.getPosition().y; ci.z = cl.getPosition().z;
-
-    float sumT = 0.f;
-    for (const auto& hit : cl.getHits()) {
-      ci.hitsX.push_back(hit.getPosition().x);
-      ci.hitsY.push_back(hit.getPosition().y);
-      ci.hitsZ.push_back(hit.getPosition().z);
-      ci.hitsTime.push_back(hit.getTime());
-      sumT += hit.getTime();
-    }
-    ci.time = cl.getHits().empty() ? -99.f : sumT / cl.getHits().size();
-
-    if (hasTrack) {
-      // Reconstruct the AtLastHit TrackState to propagate to this cluster
-      const auto& track = part.getTracks()[0];
-      auto ts2 = *std::find_if(track.getTrackStates().begin(), track.getTrackStates().end(),
-                                [](auto ts) { return static_cast<int>(ts.location) ==
-                                                     static_cast<int>(TrackStateLocation::AtLastHit); });
-      const auto [path, deltaT] = computeHelixPathAndTimeToPoint(ts2, cl.getPosition(), trackAtLastHit.beta);
-      ci.propTime = deltaT;
-      ci.propPath = path;
-    } else {
-      // No track: infer direction via PCA over this cluster's own hits,
-      // or fall back to a straight line from the origin to the cluster position.
-      edm4hep::Vector3f direction;
-      if (ci.hitsX.size() >= 2) {
-        direction = estimateDirectionPCA(ci.hitsX, ci.hitsY, ci.hitsZ);
-      } else {
-        direction = {0.f, 0.f, 1.f}; // arbitrary, unused by propagateClusterTime
-      }
-      const auto [path, deltaT] = propagateClusterTime(cl.getPosition(), direction, /*beta=*/1.0f);
-      ci.propTime = deltaT;
-      ci.propPath = path;
-    }
-
-    result.push_back(std::move(ci));
-  }
-  return result;
-}
-
-// =====================================================================
-// 3) Vertex time = average of all particle times
-// =====================================================================
-float CLUEVertexing::computeParticleTime(const ParticleInfo& p) const {
-  std::vector<float> times;
-  std::vector<float> errors;
-
-  if (p.hasTrack) {
-    times.push_back(p.track.t0);
-    errors.push_back(0.03f); // track timing resolution, tune as needed
-  }
-  for (const auto& cl : p.clusters) {
-    // cluster time propagated back using propTime computed in fillClusterInfo
-    times.push_back(cl.time - cl.propTime);
-    errors.push_back(0.1f); // cluster timing resolution, tune as needed
-  }
-
-  if (times.empty()) return -99.f;
-  const auto [mean, err] = computeWeightedMeanAndStd(times, errors);
-  return mean;
-}
-
-// =====================================================================
-// Main entry point
-// =====================================================================
-void CLUEVertexing::operator()(const VertexColl& /*vtx_coll*/, const PartColl& part_coll) const {
+void CLUEVertexing::operator()(const VertexColl& vertices, const PartColl& pfos) const {
   cleanTrees();
+  std::set<Key> assigned;
+  int trackIndex = 0, clusterIndex = 0;
 
-  // ---- Step 1: build (zip, pt) per particle for CLUE vertexing ----
-  std::vector<float> zip_all, pt_all;
-  std::vector<int> partIndexForClue;
+  const auto fillParticle = [&](const PFO& p, int vertexIndex,
+                                const std::optional<TVector3>& target) -> std::optional<float> {
+    std::vector<int> tracks, clusters;
+    std::optional<float> time;
+    std::optional<edm4hep::TrackState> lastState;
+    std::optional<float> vertexToLast;
+    float trackBeta = 0.;
+    float weightedTime = 0., sumWeight = 0.;
 
-  for (const auto& part : part_coll) {
-    if (part.getTracks().empty()) continue; // CLUE input requires a track-based zip/pt for now
-    const auto& track = part.getTracks()[0];
-    auto ts1 = *std::find_if(track.getTrackStates().begin(), track.getTrackStates().end(),
-                              [](auto ts) { return static_cast<int>(ts.location) ==
-                                                   static_cast<int>(TrackStateLocation::AtIP); });
-    const auto [pT1, p1] = computeMomentum(ts1);
-    zip_all.push_back(ts1.Z0);
-    pt_all.push_back(pT1);
-    partIndexForClue.push_back(part.id().index);
-  }
+    const auto addTime = [&](float t, float sigma) {
+      if (!std::isfinite(t)) return;
+      const float w = 1. / (sigma * sigma);
+      weightedTime += w * t;
+      sumWeight += w;
+    };
+    const bool trackless = p.getTracks().empty();
+    const bool photonModel = neutral(p) && trackless;
+    if (!trackless && p.getTracks()[0].isAvailable()) {
+      const auto track = p.getTracks()[0];
+      const auto states = track.getTrackStates();
+      const auto atIP = std::find_if(states.begin(), states.end(),
+                                    [](const auto& st) { return st.location == 1; });
+      const auto last = std::find_if(states.begin(), states.end(),
+                                    [](const auto& st) { return st.location == 3; });
+      const bool hasLast = last != states.end();
+      const auto hits = track.getTrackerHits();
+      const float raw = !hits.empty() && hits.back().isAvailable() ? hits.back().getTime() : missing;
+      float beta = missing, path = missing;
+      if (hasLast) {
+        const auto pt = transverseMomentum(*last);
+        if (pt > 0 && std::isfinite(last->tanLambda)) {
+          const float mom = pt*std::hypot(1., static_cast<float>(last->tanLambda));
+          if (std::isfinite(mom)) beta = mom/std::hypot(mom, pion);
+        }
+        if (target && beta > 0) {
+          if (const auto length = helixLength(*last, *target)) {
+            path = *length;
+            lastState = *last;
+            vertexToLast = *length;
+            trackBeta = beta;
 
-  const std::vector<int> clusterIDs = runClueVertexing(zip_all, pt_all);
-
-  // Group particle indices by CLUE vertex id
-  std::unordered_map<int, std::vector<int>> vertexToParticles;
-  for (size_t i = 0; i < clusterIDs.size(); ++i) {
-    if (clusterIDs[i] < 0) continue; // outlier / noise, not associated to a vertex
-    vertexToParticles[clusterIDs[i]].push_back(partIndexForClue[i]);
-  }
-
-  // ---- Step 2 & 3: loop over particles, fill track/cluster info, average vertex time ----
-  int globalTrackIndex = 0, globalClusterIndex = 0, globalParticleIndex = 0;
-
-  for (const auto& [vtxID, partIndices] : vertexToParticles) {
-    std::vector<float> vertexTimes;
-
-    for (const auto& part : part_coll) {
-      if (std::find(partIndices.begin(), partIndices.end(), part.id().index) == partIndices.end())
-        continue;
-
-      ParticleInfo pinfo;
-      pinfo.hasTrack = !part.getTracks().empty();
-      pinfo.usedInVertex = true;
-
-      // target for track propagation: use vertex position once available,
-      // otherwise fall back to origin (placeholder until vtx_coll is filled in)
-      const edm4hep::Vector3f target{0.f, 0.f, 0.f};
-
-      std::vector<int> p_tracks, p_clusters;
-
-      if (pinfo.hasTrack) {
-        fillTrackInfo(part, target, pinfo.track);
-
-        trk_D0.push_back(pinfo.track.D0);
-        trk_phi.push_back(pinfo.track.phi);
-        trk_omega.push_back(pinfo.track.omega);
-        trk_Z0.push_back(pinfo.track.Z0);
-        trk_tanLambda.push_back(pinfo.track.tanLambda);
-        trk_refPointX.push_back(pinfo.track.refX);
-        trk_refPointY.push_back(pinfo.track.refY);
-        trk_refPointZ.push_back(pinfo.track.refZ);
-        trk_zip.push_back(pinfo.track.zip);
-        trk_pt.push_back(pinfo.track.pt);
-        track_time.push_back(pinfo.track.time);
-        track_t0.push_back(pinfo.track.t0);
-        track_path.push_back(pinfo.track.path);
-        track_beta.push_back(pinfo.track.beta);
-        p_tracks.push_back(globalTrackIndex++);
+            if (validTime(raw))
+              time = raw - *length / (beta * c);
+          }
+        }
       }
-
-      pinfo.clusters = fillClusterInfo(part, pinfo.hasTrack, pinfo.track);
-      for (const auto& ci : pinfo.clusters) {
-        clus_energy.push_back(ci.energy);
-        clus_x.push_back(ci.x); clus_y.push_back(ci.y); clus_z.push_back(ci.z);
-        clus_time.push_back(ci.time);
-        clus_propTime.push_back(ci.propTime);
-        clus_propPath.push_back(ci.propPath);
-        clus_hits_x.push_back(ci.hitsX);
-        clus_hits_y.push_back(ci.hitsY);
-        clus_hits_z.push_back(ci.hitsZ);
-        clus_hits_time.push_back(ci.hitsTime);
-        p_clusters.push_back(globalClusterIndex++);
-      }
-
-      pinfo.particleTime = computeParticleTime(pinfo);
-      vertexTimes.push_back(pinfo.particleTime);
-
-      part_tracks.push_back(p_tracks);
-      part_clusters.push_back(p_clusters);
-      p_isVertexAssociated.push_back(true);
-      p_time.push_back(pinfo.particleTime);
-      globalParticleIndex++;
+      trk_D0.push_back(hasLast ? last->D0 : missing);
+      trk_phi.push_back(hasLast ? last->phi : missing);
+      trk_omega.push_back(hasLast ? last->omega : missing);
+      trk_Z0.push_back(hasLast ? last->Z0 : missing);
+      trk_tanLambda.push_back(hasLast ? last->tanLambda : missing);
+      trk_refX.push_back(hasLast ? last->referencePoint.x : missing);
+      trk_refY.push_back(hasLast ? last->referencePoint.y : missing);
+      trk_refZ.push_back(hasLast ? last->referencePoint.z : missing);
+      trk_zip.push_back(atIP != states.end() ? atIP->Z0 : missing);
+      trk_pt.push_back(atIP != states.end() ? transverseMomentum(*atIP) : missing);
+      track_time.push_back(raw);
+      track_t0.push_back(time.value_or(missing));
+      if (time) addTime(*time, 0.03);
+      track_path.push_back(path);
+      track_beta.push_back(beta);
+      tracks.push_back(trackIndex++);
     }
 
-    // ---- vertex time = average over particle times ----
-    std::vector<float> validTimes;
-    for (float t : vertexTimes) if (t > -90.f) validTimes.push_back(t);
-
-    float vtxTime = -99.f, vtxTimeErr = -1.f;
-    if (!validTimes.empty()) {
-      std::vector<float> errors(validTimes.size(), 0.05f);
-      const auto [mean, err] = computeWeightedMeanAndStd(validTimes, errors);
-      vtxTime = mean;
-      vtxTimeErr = err;
+    if (target && photonModel) {
+      double sum = 0.;
+      unsigned n = 0;
+      for (const auto& h : pooledHits(p)) {
+        if (!validTime(h.time)) continue;
+        sum += h.time - (h.position - *target).Mag()/c;
+        ++n;
+      }
+      if (n) time = sum/n;
     }
 
-    v_time.push_back(vtxTime);
-    v_timeErr.push_back(vtxTimeErr);
-    // v_x, v_y, v_z can be filled once CLUE also gives a spatial vertex position
-  }
+    for (const auto& cl : p.getClusters()) {
+      if (!cl.isAvailable()) continue;
+      const auto pos = cl.getPosition();
+      clus_energy.push_back(cl.getEnergy());
+      clus_x.push_back(pos.x);
+      clus_y.push_back(pos.y);
+      clus_z.push_back(pos.z);
+      std::vector<float> x, y, z, t;
+      double sumT = 0., sumL = 0.;
+      unsigned n = 0, nPath = 0;
+      for (const auto& h : cl.getHits()) {
+        if (!h.isAvailable()) continue;
+        const auto hp = h.getPosition();
+        x.push_back(hp.x); y.push_back(hp.y); z.push_back(hp.z); t.push_back(h.getTime());
+        if (!validTime(h.getTime())) continue;
+        sumT += h.getTime();
+        ++n;
+        if (target && photonModel && finite(xyz(hp))) {
+          sumL += (xyz(hp) - *target).Mag();
+          ++nPath;
+        }
+      }
+      clus_time.push_back(n ? sumT/n : missing);
+      float propPath = nPath ? sumL / nPath : missing;
+      float propTime = nPath ? sumL / (nPath * c) : missing;
 
+      if (lastState && vertexToLast && finite(xyz(pos))) {
+        if (const auto lastToCluster = helixLength(*lastState, xyz(pos))) {
+          propPath = *vertexToLast + *lastToCluster;
+          propTime = propPath / (trackBeta * c);
+
+          if (n)
+            addTime(sumT / n - propTime, 0.10);  // ns; nominal cluster uncertainty
+        }
+      }
+
+      clus_propPath.push_back(propPath);
+      clus_propTime.push_back(propTime);
+      clus_hits_x.push_back(std::move(x));
+      clus_hits_y.push_back(std::move(y));
+      clus_hits_z.push_back(std::move(z));
+      clus_hits_time.push_back(std::move(t));
+      clusters.push_back(clusterIndex++);
+    }
+    part_tracks.push_back(std::move(tracks));
+    part_clusters.push_back(std::move(clusters));
+    p_isVertexAssociated.push_back(vertexIndex >= 0);
+    p_vertexIndex.push_back(vertexIndex);
+    if (sumWeight > 0.)
+      time = weightedTime / sumWeight;
+    p_time.push_back(time.value_or(missing));
+    return time;
+  };
+
+  const auto fillVertex = [&](const auto& particles, const TVector3& position, bool fitted) {
+    const int vertexIndex = static_cast<int>(v_x.size());
+    const std::optional<TVector3> target = finite(position) ? std::optional{position} : std::nullopt;
+    std::vector<int> rows;
+    double sum = 0.;
+    unsigned n = 0;
+    for (const auto& p : particles) {
+      if (!p.isAvailable() || !assigned.insert(key(p)).second) continue;
+      rows.push_back(static_cast<int>(p_time.size()));
+      const auto time = fillParticle(p, vertexIndex, target);
+      if (time && std::isfinite(*time)) { sum += *time; ++n; }
+    }
+    const double t = n ? sum/n : missing;
+    v_x.push_back(position.X());
+    v_y.push_back(position.Y());
+    v_z.push_back(position.Z());
+    v_time.push_back(t);
+    v_timeErr.push_back(n ? 0.05/std::sqrt(n) : -1.);
+    v_particles.push_back(std::move(rows));
+    v_isNeutralFit.push_back(fitted);
+    return n ? std::optional<double>{t} : std::nullopt;
+  };
+
+  for (const auto& v : vertices) {
+    if (v.isAvailable()) fillVertex(v.getParticles(), xyz(v.getPosition()), false);
+  }
+  std::vector<PFO> candidates;
+  for (const auto& p : pfos) {
+    if (p.isAvailable() && !assigned.count(key(p)) && neutral(p) && p.getTracks().empty())
+      candidates.push_back(p);
+  }
+  if (const auto fit = fitNeutralVertex(candidates)) {
+    const auto time = fillVertex(fit->used, fit->pos, true);
+    debug() << "Neutral fit residuals vs (0,0,0;0): dx=" << fit->pos.X()
+            << " dy=" << fit->pos.Y() << " dz=" << fit->pos.Z()
+            << " |dr|=" << fit->pos.Mag() << " mm; dt="
+            << time.value_or(std::numeric_limits<double>::quiet_NaN())
+            << " ns; axes=" << fit->used.size() << "; RMS axis DCA=" << fit->rms
+            << " mm" << endmsg;
+  }
+  for (const auto& p : pfos) {
+    if (p.isAvailable() && assigned.insert(key(p)).second)
+      fillParticle(p, -1, std::nullopt);
+  }
   t_vertices->Fill();
   t_particles->Fill();
   t_tracks->Fill();
@@ -436,12 +351,12 @@ void CLUEVertexing::initializeTrees() {
   t_vertices->Branch("time", &v_time);
   t_vertices->Branch("timeErr", &v_timeErr);
   t_vertices->Branch("particles", &v_particles);
-
+  t_vertices->Branch("isNeutralFit", &v_isNeutralFit);
   t_particles->Branch("tracks", &part_tracks);
   t_particles->Branch("clusters", &part_clusters);
   t_particles->Branch("hasVertex", &p_isVertexAssociated);
+  t_particles->Branch("vertexIndex", &p_vertexIndex);
   t_particles->Branch("time", &p_time);
-
   t_tracks->Branch("time", &track_time);
   t_tracks->Branch("t0", &track_t0);
   t_tracks->Branch("path", &track_path);
@@ -451,12 +366,11 @@ void CLUEVertexing::initializeTrees() {
   t_tracks->Branch("trk_omega", &trk_omega);
   t_tracks->Branch("trk_Z0", &trk_Z0);
   t_tracks->Branch("trk_tanLambda", &trk_tanLambda);
-  t_tracks->Branch("trk_refPointX", &trk_refPointX);
-  t_tracks->Branch("trk_refPointY", &trk_refPointY);
-  t_tracks->Branch("trk_refPointZ", &trk_refPointZ);
+  t_tracks->Branch("trk_refPointX", &trk_refX);
+  t_tracks->Branch("trk_refPointY", &trk_refY);
+  t_tracks->Branch("trk_refPointZ", &trk_refZ);
   t_tracks->Branch("zip", &trk_zip);
   t_tracks->Branch("pt", &trk_pt);
-
   t_clusters->Branch("energy", &clus_energy);
   t_clusters->Branch("x", &clus_x);
   t_clusters->Branch("y", &clus_y);
@@ -477,9 +391,11 @@ void CLUEVertexing::cleanTrees() const {
   v_time.clear();
   v_timeErr.clear();
   v_particles.clear();
+  v_isNeutralFit.clear();
   part_tracks.clear();
   part_clusters.clear();
   p_isVertexAssociated.clear();
+  p_vertexIndex.clear();
   p_time.clear();
   track_time.clear();
   track_t0.clear();
@@ -490,9 +406,9 @@ void CLUEVertexing::cleanTrees() const {
   trk_omega.clear();
   trk_Z0.clear();
   trk_tanLambda.clear();
-  trk_refPointX.clear();
-  trk_refPointY.clear();
-  trk_refPointZ.clear();
+  trk_refX.clear();
+  trk_refY.clear();
+  trk_refZ.clear();
   trk_zip.clear();
   trk_pt.clear();
   clus_energy.clear();
@@ -508,7 +424,4 @@ void CLUEVertexing::cleanTrees() const {
   clus_hits_time.clear();
 }
 
-StatusCode CLUEVertexing::finalize() {
-  if (Gaudi::Algorithm::finalize().isFailure()) return StatusCode::FAILURE;
-  return StatusCode::SUCCESS;
-}
+StatusCode CLUEVertexing::finalize() { return Gaudi::Algorithm::finalize(); }
