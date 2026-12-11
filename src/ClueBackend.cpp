@@ -156,36 +156,19 @@ ResultMap launchClustering(ClueBackend<nDim>* backend, const std::vector<clue::C
   return makeAssociationMap<nDim>(cluePoints);
 }
 
-ResultMap launchVertexing(ClueBackend<1>* backend, const std::vector<float>& zip, const std::vector<float>& pt) {
-  const int n = static_cast<int>(zip.size());
-  std::vector<float> floatBuffer(n * 2);
-  std::vector<int> intBuffer(n * 2);
-  std::copy(zip.begin(), zip.end(), floatBuffer.begin());
-  std::copy(pt.begin(), pt.end(), floatBuffer.begin() + n);
-  clue::PointsHost<1> cluePoints(*backend->queue, n, floatBuffer.data(), intBuffer.data());
-
-  backend->clueAlgo->make_clusters(*backend->queue, cluePoints);
-
-  return makeAssociationMap<1>(cluePoints);
-}
-
 // Explicit instantiations
-template struct ClueBackend<1>;
 template struct ClueBackend<2>;
 template struct ClueBackend<3>;
 template struct ClueBackend<4>;
 
-template ClueBackend<1>* createBackend<1>();
 template ClueBackend<2>* createBackend<2>();
 template ClueBackend<3>* createBackend<3>();
 template ClueBackend<4>* createBackend<4>();
 
-template void destroyBackend<1>(ClueBackend<1>*);
 template void destroyBackend<2>(ClueBackend<2>*);
 template void destroyBackend<3>(ClueBackend<3>*);
 template void destroyBackend<4>(ClueBackend<4>*);
 
-template std::string setupBackend<1>(ClueBackend<1>*, float, float, float, float, int, ClueCoordinate);
 template std::string setupBackend<2>(ClueBackend<2>*, float, float, float, float, int, ClueCoordinate);
 template std::string setupBackend<3>(ClueBackend<3>*, float, float, float, float, int, ClueCoordinate);
 template std::string setupBackend<4>(ClueBackend<4>*, float, float, float, float, int, ClueCoordinate);
